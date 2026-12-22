@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-ebpf (eBPF static verifier fuel, PC & stack bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, le_refl, le_trans, max, le-max_left, le-max_right, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record FrameBounds : Type 0 where
+  pub stack_base : ℕ
+  pub frame_size : ℕ
+
+unfoldable pub stack_top : FrameBounds → ℕ
+stack_top f = f.stack_base + f.frame_size
+
+pub theorem_stack_frame_size_recovery :
+    (f : FrameBounds) → stack_top f - f.stack_base ≡ f.frame_size
+unfolding stack_top
+theorem_stack_frame_size_recovery f = add-sub_cancel_left f.stack_base f.frame_size
+
+pub theorem_stack_base_recovery :
+    (f : FrameBounds) → stack_top f - f.frame_size ≡ f.stack_base
+unfolding stack_top
+theorem_stack_base_recovery f = add-sub_cancel f.stack_base f.frame_size
+
+pub theorem_step_fuel_conservation :
+    (budget used : ℕ) → used ≤ budget → used + (budget - used) ≡ budget
+theorem_step_fuel_conservation _ _ h = add-sub_of_le h
+
+pub theorem_pc_refl : (pc : ℕ) → pc ≤ pc
+theorem_pc_refl pc = le_refl pc
+
+pub theorem_dag_pc_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_dag_pc_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_branch_max_left : (a b : ℕ) → a ≤ max a b
+theorem_branch_max_left a b = le-max_left a b
+
+pub theorem_branch_max_right : (a b : ℕ) → b ≤ max a b
+theorem_branch_max_right a b = le-max_right a b

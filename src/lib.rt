@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ebpf`: Pure-Rattle RFC 9669 Linux eBPF 64-bit ISA assembler, disassembler,
+//! static CFG/register safety verifier (DAG loop-free + bounds + R0/R10 checks), and deterministic VM.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+// RFC 9669 Instruction Classes & Opcodes
+pub const BPF_ALU64: u8 = 0x07;
+pub const BPF_JMP: u8 = 0x05;
+
+pub const BPF_MOV_K: u8 = 0xB7;   // dst = imm
+pub const BPF_MOV_X: u8 = 0xBF;   // dst = src
+pub const BPF_ADD_K: u8 = 0x07;   // dst += imm
+pub const BPF_ADD_X: u8 = 0x0F;   // dst += src
+pub const BPF_SUB_K: u8 = 0x17;   // dst -= imm
+pub const BPF_SUB_X: u8 = 0x1F;   // dst -= src
+pub const BPF_MUL_K: u8 = 0x27;   // dst *= imm
+pub const BPF_AND_K: u8 = 0x57;   // dst &= imm
+pub const BPF_OR_K: u8 = 0x47;    // dst |= imm
+pub const BPF_LSH_K: u8 = 0x67;   // dst <<= imm
+pub const BPF_RSH_K: u8 = 0x77;   // dst >>= imm
+pub const BPF_XOR_X: u8 = 0xAF;   // dst ^= src
+
+pub const BPF_LDX_MEM_B: u8 = 0x71;  // dst = *(u8 *)(src + off)
+pub const BPF_LDX_MEM_H: u8 = 0x69;  // dst = *(u16 *)(src + off)
+pub const BPF_LDX_MEM_W: u8 = 0x61;  // dst = *(u32 *)(src + off)
+pub const BPF_LDX_MEM_DW: u8 = 0x79; // dst = *(u64 *)(src + off)
+
+pub const BPF_JA: u8 = 0x05;      // pc += off
+pub const BPF_JEQ_K: u8 = 0x15;   // if dst == imm { pc += off }
+pub const BPF_JGT_K: u8 = 0x25;   // if dst > imm { pc += off }
+pub const BPF_JGE_K: u8 = 0x35;   // if dst >= imm { pc += off }
+pub const BPF_JNE_K: u8 = 0x55;   // if dst != imm { pc += off }
+pub const BPF_EXIT: u8 = 0x95;    // return R0
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EbpfError {
+    EmptyProgram,
+    InvalidBytecodeLength,
+    InvalidRegister(u8),
+    WriteToFramePointer,
+    BackwardJumpNotAllowed(usize),
+    JumpOutOfBounds(usize),
+    FallthroughWithoutExit,
+    UninitializedRegisterRead { pc: usize, reg: u8 },
+    UnsupportedOpcode(u8),
+    MemoryOutOfBounds,
+    StepLimitExceeded,
+}
+
+/// Standard 64-bit Linux `struct bpf_insn` (little-endian wire encoding per RFC 9669).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BpfInsn {
+    pub opcode: u8,
+    pub dst_reg: u8,
+    pub src_reg: u8,
+    pub off: i16,
+    pub imm: i32,
+}
+
+impl BpfInsn {
+    pub const fn new(opcode: u8, dst_reg: u8, src_reg: u8, off: i16, imm: i32) -> BpfInsn {
+        BpfInsn { opcode, dst_reg, src_reg, off, imm }
+    }
+
+    pub const fn mov64_imm(dst: u8, imm: i32) -> BpfInsn { Self::new(BPF_MOV_K, dst, 0, 0, imm) }
+    pub const fn mov64_reg(dst: u8, src: u8) -> BpfInsn { Self::new(BPF_MOV_X, dst, src, 0, 0) }
+    pub const fn add64_imm(dst: u8, imm: i32) -> BpfInsn { Self::new(BPF_ADD_K, dst, 0, 0, imm) }
+    pub const fn add64_reg(dst: u8, src: u8) -> BpfInsn { Self::new(BPF_ADD_X, dst, src, 0, 0) }
+    pub const fn ldx_u16(dst: u8, src: u8, off: i16) -> BpfInsn { Self::new(BPF_LDX_MEM_H, dst, src, off, 0) }
+    pub const fn ldx_u8(dst: u8, src: u8, off: i16) -> BpfInsn { Self::new(BPF_LDX_MEM_B, dst, src, off, 0) }
+    pub const fn jeq_imm(dst: u8, imm: i32, off: i16) -> BpfInsn { Self::new(BPF_JEQ_K, dst, 0, off, imm) }
+    pub const fn jne_imm(dst: u8, imm: i32, off: i16) -> BpfInsn { Self::new(BPF_JNE_K, dst, 0, off, imm) }
+    pub const fn ja(off: i16) -> BpfInsn { Self::new(BPF_JA, 0, 0, off, 0) }
+    pub const fn exit() -> BpfInsn { Self::new(BPF_EXIT, 0, 0, 0, 0) }
+
+    pub fn encode(&self) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = self.opcode;
+        b[1] = (self.dst_reg & 0x0F) | ((self.src_reg & 0x0F) << 4);
+        b[2..4].copy_from_slice(&self.off.to_le_bytes());
+        b[4..8].copy_from_slice(&self.imm.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8; 8]) -> BpfInsn {
+        BpfInsn {
+            opcode: b[0],
+            dst_reg: b[1] & 0x0F,
+            src_reg: b[1] >> 4,
+            off: i16::from_le_bytes([b[2], b[3]]),
+            imm: i32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        }
+    }
+}
+
+pub fn encode_program(insns: &[BpfInsn]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(insns.len() * 8);
+    for insn in insns {
+        out.extend_from_slice(&insn.encode());
+    }
+    out
+}
+
+pub fn decode_program(bytes: &[u8]) -> Result<Vec<BpfInsn>, EbpfError> {
+    if bytes.is_empty() {
+        return Err(EbpfError::EmptyProgram);
+    }
+    if (bytes.len() % 8) != 0 {
+        return Err(EbpfError::InvalidBytecodeLength);
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 8);
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&bytes[off..off + 8]);
+        out.push(BpfInsn::decode(&raw));
+        off += 8;
+    }
+    Ok(out)
+}
+
+/// Static eBPF safety verifier enforcing:
+/// 1. Valid registers (`0..=10`), read-only `R10` frame pointer
+/// 2. Strict DAG (no backward jumps / infinite loops) and in-bounds jump targets
+/// 3. Definite initialization of read registers and `R0` before `BPF_EXIT`
+/// 4. No fallthrough past end of program
+pub fn verify_program(insns: &[BpfInsn]) -> Result<(), EbpfError> {
+    if insns.is_empty() {
+        return Err(EbpfError::EmptyProgram);
+    }
+    let n = insns.len();
+    // Forward dataflow bitmask of definitely-initialized registers at each PC (initially R1=ctx, R10=fp)
+    let init_entry: u16 = (1 << 1) | (1 << 10);
+    let mut reg_mask = vec![0xFFFFu16; n];
+    let mut reachable = vec![false; n];
+    reg_mask[0] = init_entry;
+    reachable[0] = true;
+
+    let mut pc = 0usize;
+    while pc < n {
+        if !reachable[pc] {
+            pc += 1;
+            continue;
+        }
+        let insn = insns[pc];
+        if insn.dst_reg > 10 {
+            return Err(EbpfError::InvalidRegister(insn.dst_reg));
+        }
+        if insn.src_reg > 10 {
+            return Err(EbpfError::InvalidRegister(insn.src_reg));
+        }
+        let mut live = reg_mask[pc];
+        let check_read = |reg: u8, mask: u16| -> Result<(), EbpfError> {
+            if (mask & (1u16 << reg)) == 0 {
+                return Err(EbpfError::UninitializedRegisterRead { pc, reg });
+            }
+            Ok(())
+        };
+        let check_write = |reg: u8| -> Result<(), EbpfError> {
+            if reg == 10 {
+                return Err(EbpfError::WriteToFramePointer);
+            }
+            Ok(())
+        };
+
+        match insn.opcode {
+            BPF_MOV_K => {
+                check_write(insn.dst_reg)?;
+                live |= 1u16 << insn.dst_reg;
+            }
+            BPF_MOV_X => {
+                check_read(insn.src_reg, live)?;
+                check_write(insn.dst_reg)?;
+                live |= 1u16 << insn.dst_reg;
+            }
+            BPF_ADD_K | BPF_SUB_K | BPF_MUL_K | BPF_AND_K | BPF_OR_K | BPF_LSH_K | BPF_RSH_K => {
+                check_read(insn.dst_reg, live)?;
+                check_write(insn.dst_reg)?;
+            }
+            BPF_ADD_X | BPF_SUB_X | BPF_XOR_X => {
+                check_read(insn.dst_reg, live)?;
+                check_read(insn.src_reg, live)?;
+                check_write(insn.dst_reg)?;
+            }
+            BPF_LDX_MEM_B | BPF_LDX_MEM_H | BPF_LDX_MEM_W | BPF_LDX_MEM_DW => {
+                check_read(insn.src_reg, live)?;
+                check_write(insn.dst_reg)?;
+                live |= 1u16 << insn.dst_reg;
+            }
+            BPF_JA => {
+                if insn.off < 0 {
+                    return Err(EbpfError::BackwardJumpNotAllowed(pc));
+                }
+                let target = pc + 1 + (insn.off as usize);
+                if target >= n {
+                    return Err(EbpfError::JumpOutOfBounds(pc));
+                }
+                reachable[target] = true;
+                reg_mask[target] &= live;
+                pc += 1;
+                continue;
+            }
+            BPF_JEQ_K | BPF_JGT_K | BPF_JGE_K | BPF_JNE_K => {
+                check_read(insn.dst_reg, live)?;
+                if insn.off < 0 {
+                    return Err(EbpfError::BackwardJumpNotAllowed(pc));
+                }
+                let target = pc + 1 + (insn.off as usize);
+                if target >= n || pc + 1 >= n {
+                    return Err(EbpfError::JumpOutOfBounds(pc));
+                }
+                reachable[target] = true;
+                reg_mask[target] &= live;
+                reachable[pc + 1] = true;
+                reg_mask[pc + 1] &= live;
+                pc += 1;
+                continue;
+            }
+            BPF_EXIT => {
+                check_read(0, live)?;
+                pc += 1;
+                continue;
+            }
+            other => return Err(EbpfError::UnsupportedOpcode(other)),
+        }
+
+        if pc + 1 >= n {
+            return Err(EbpfError::FallthroughWithoutExit);
+        }
+        reachable[pc + 1] = true;
+        reg_mask[pc + 1] &= live;
+        pc += 1;
+    }
+    Ok(())
+}
+
+/// Executes a verified eBPF program over a read-only packet/context slice (`R1` = base pointer 0).
+pub fn execute_verified(insns: &[BpfInsn], ctx_mem: &[u8]) -> Result<u64, EbpfError> {
+    verify_program(insns)?;
+    let mut regs = [0u64; 11];
+    regs[1] = 0; // Base offset into ctx_mem
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    let max_steps = insns.len() * 2 + 16;
+
+    while pc < insns.len() {
+        steps += 1;
+        if steps > max_steps {
+            return Err(EbpfError::StepLimitExceeded);
+        }
+        let insn = insns[pc];
+        let d = insn.dst_reg as usize;
+        let s = insn.src_reg as usize;
+        match insn.opcode {
+            BPF_MOV_K => regs[d] = insn.imm as i64 as u64,
+            BPF_MOV_X => regs[d] = regs[s],
+            BPF_ADD_K => regs[d] = regs[d].wrapping_add(insn.imm as i64 as u64),
+            BPF_ADD_X => regs[d] = regs[d].wrapping_add(regs[s]),
+            BPF_SUB_K => regs[d] = regs[d].wrapping_sub(insn.imm as i64 as u64),
+            BPF_SUB_X => regs[d] = regs[d].wrapping_sub(regs[s]),
+            BPF_MUL_K => regs[d] = regs[d].wrapping_mul(insn.imm as i64 as u64),
+            BPF_AND_K => regs[d] &= insn.imm as i64 as u64,
+            BPF_OR_K => regs[d] |= insn.imm as i64 as u64,
+            BPF_LSH_K => regs[d] = regs[d].wrapping_shl(insn.imm as u32),
+            BPF_RSH_K => regs[d] = regs[d].wrapping_shr(insn.imm as u32),
+            BPF_XOR_X => regs[d] ^= regs[s],
+            BPF_LDX_MEM_B => {
+                let addr = (regs[s] as i64 + insn.off as i64) as usize;
+                if addr >= ctx_mem.len() { return Err(EbpfError::MemoryOutOfBounds); }
+                regs[d] = ctx_mem[addr] as u64;
+            }
+            BPF_LDX_MEM_H => {
+                let addr = (regs[s] as i64 + insn.off as i64) as usize;
+                if addr + 2 > ctx_mem.len() { return Err(EbpfError::MemoryOutOfBounds); }
+                regs[d] = u16::from_le_bytes([ctx_mem[addr], ctx_mem[addr + 1]]) as u64;
+            }
+            BPF_LDX_MEM_W => {
+                let addr = (regs[s] as i64 + insn.off as i64) as usize;
+                if addr + 4 > ctx_mem.len() { return Err(EbpfError::MemoryOutOfBounds); }
+                regs[d] = u32::from_le_bytes([ctx_mem[addr], ctx_mem[addr + 1], ctx_mem[addr + 2], ctx_mem[addr + 3]]) as u64;
+            }
+            BPF_LDX_MEM_DW => {
+                let addr = (regs[s] as i64 + insn.off as i64) as usize;
+                if addr + 8 > ctx_mem.len() { return Err(EbpfError::MemoryOutOfBounds); }
+                regs[d] = u64::from_le_bytes([
+                    ctx_mem[addr], ctx_mem[addr + 1], ctx_mem[addr + 2], ctx_mem[addr + 3],
+                    ctx_mem[addr + 4], ctx_mem[addr + 5], ctx_mem[addr + 6], ctx_mem[addr + 7],
+                ]);
+            }
+            BPF_JA => {
+                pc = pc + 1 + (insn.off as usize);
+                continue;
+            }
+            BPF_JEQ_K => {
+                if regs[d] == (insn.imm as i64 as u64) {
+                    pc = pc + 1 + (insn.off as usize);
+                    continue;
+                }
+            }
+            BPF_JGT_K => {
+                if regs[d] > (insn.imm as i64 as u64) {
+                    pc = pc + 1 + (insn.off as usize);
+                    continue;
+                }
+            }
+            BPF_JGE_K => {
+                if regs[d] >= (insn.imm as i64 as u64) {
+                    pc = pc + 1 + (insn.off as usize);
+                    continue;
+                }
+            }
+            BPF_JNE_K => {
+                if regs[d] != (insn.imm as i64 as u64) {
+                    pc = pc + 1 + (insn.off as usize);
+                    continue;
+                }
+            }
+            BPF_EXIT => return Ok(regs[0]),
+            other => return Err(EbpfError::UnsupportedOpcode(other)),
+        }
+        pc += 1;
+    }
+    Err(EbpfError::FallthroughWithoutExit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ebpf_xdp_packet_filter_bytecode_verifier_and_vm() {
+        // XDP packet filter: check EtherType == 0x0800 (IPv4 = LE 0x0008 at byte offset 12); return XDP_PASS(2) else XDP_DROP(1)
+        let prog = vec![
+            BpfInsn::ldx_u16(2, 1, 12),        // r2 = *(u16 *)(r1 + 12)
+            BpfInsn::jeq_imm(2, 0x0008, 2),    // if r2 == 0x0008 goto +2 (pc=4)
+            BpfInsn::mov64_imm(0, 1),          // r0 = XDP_DROP (1)
+            BpfInsn::exit(),
+            BpfInsn::mov64_imm(0, 2),          // r0 = XDP_PASS (2)
+            BpfInsn::exit(),
+        ];
+        let raw = encode_program(&prog);
+        let decoded = decode_program(&raw).unwrap();
+        assert_eq!(decoded, prog);
+
+        let mut ipv4_eth = [0u8; 14];
+        ipv4_eth[12] = 0x08;
+        ipv4_eth[13] = 0x00;
+        assert_eq!(execute_verified(&decoded, &ipv4_eth).unwrap(), 2);
+
+        let mut arp_eth = [0u8; 14];
+        arp_eth[12] = 0x08;
+        arp_eth[13] = 0x06;
+        assert_eq!(execute_verified(&decoded, &arp_eth).unwrap(), 1);
+    }
+
+    #[test]
+    fn ebpf_verifier_rejects_loops_r10_writes_and_uninit_r0() {
+        let loop_prog = vec![BpfInsn::mov64_imm(0, 0), BpfInsn::ja(-1), BpfInsn::exit()];
+        assert_eq!(verify_program(&loop_prog), Err(EbpfError::BackwardJumpNotAllowed(1)));
+
+        let r10_write = vec![BpfInsn::mov64_imm(10, 0), BpfInsn::mov64_imm(0, 0), BpfInsn::exit()];
+        assert_eq!(verify_program(&r10_write), Err(EbpfError::WriteToFramePointer));
+
+        let uninit_r0 = vec![BpfInsn::exit()];
+        assert_eq!(
+            verify_program(&uninit_r0),
+            Err(EbpfError::UninitializedRegisterRead { pc: 0, reg: 0 })
+        );
+    }
+}

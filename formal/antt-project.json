@@ -1,0 +1,6 @@
+{
+  "name": "rattle_ebpf_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
